@@ -1,0 +1,43 @@
+/* Ceneyra Inner'ın yazı tipi ve renkleri (src-react/styles/tokens.css). */
+@font-face {
+  font-family: "Figtree";
+  src: url("fonts/Figtree.woff2") format("woff2");
+  font-weight: 300 900;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --bg-soft: #f5f6f5;
+  --panel: #ffffff;
+  --ink: #111113;
+  --muted: #5f6368;
+  --line: #d4d9d6;
+  --accent: #059669;
+  --accent-hover: #047857;
+  --accent-soft: #ecfdf5;
+  --accent-text: #047857;
+  --good: #15803d;
+  --warning: #b45309;
+  --danger: #b91c1c;
+  --shadow: 0 6px 18px rgba(16, 20, 18, 0.12);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #121214;
+    --bg-soft: #1a1a1d;
+    --panel: #1e1e22;
+    --ink: #ededef;
+    --muted: #93959e;
+    --line: #2c2c31;
+    --accent-hover: #10b981;
+    --accent-soft: rgba(5, 150, 105, 0.16);
+    --accent-text: #4ade80;
+    --good: #4ade80;
+    --warning: #fcd34d;
+    --danger: #f87171;
+    --shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+  }
+}

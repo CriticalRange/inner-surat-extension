@@ -5,10 +5,6 @@ const paketCache = new Map();
 let contactedCache = null;
 let markTimer = 0;
 
-if (typeof pdfjsLib !== "undefined") {
-  pdfjsLib.GlobalWorkerOptions.workerSrc = chrome.runtime.getURL("pdf.worker.min.js");
-}
-
 const HEADER_ALIASES = {
   TakipNo: ["takipno", "takip no", "kargotakipno", "kargo takip no"],
   Barkod: ["barkod"],
@@ -28,22 +24,6 @@ const HEADER_ALIASES = {
   ToplamDesi: ["toplam desi", "toplamdesi"]
 };
 
-const MOBILE_RE = /(?:\+90|00?90|0)?\s*5\d{2}[\s./-]*\d{3}[\s./-]*\d{2}[\s./-]*\d{2}/g;
-
-function normalizeHeader(text) {
-  return (text || "")
-    .replace(/\u00a0/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .toLocaleLowerCase("tr-TR")
-    .replace(/ı/g, "i")
-    .replace(/İ/g, "i");
-}
-
-function foldKey(text) {
-  return normalizeHeader(text).replace(/[^a-z0-9]/g, "");
-}
-
 let spareDesiLimit = SK_DEFAULT_SPARE_DESI;
 
 function normalizeSpareDesi(value) {
@@ -56,14 +36,25 @@ function getSettings() {
   return new Promise((resolve) => {
     const fallback = {
       template: SK_DEFAULT_TEMPLATE,
+      spareTemplate: SK_DEFAULT_SPARE_TEMPLATE,
       warnIfDelivered: SK_DEFAULT_WARN_IF_DELIVERED,
       spareDesi: SK_DEFAULT_SPARE_DESI
     };
     try {
       chrome.storage.sync.get(fallback, (result) => {
         spareDesiLimit = normalizeSpareDesi(result.spareDesi);
+        const stored = result.template || SK_DEFAULT_TEMPLATE;
+        const template = migratePlanlananTemplate(stored);
+        if (template !== stored) {
+          try {
+            chrome.storage.sync.set({ template });
+          } catch (err) {
+            /* ignore */
+          }
+        }
         resolve({
-          template: result.template || SK_DEFAULT_TEMPLATE,
+          template,
+          spareTemplate: result.spareTemplate || SK_DEFAULT_SPARE_TEMPLATE,
           warnIfDelivered: result.warnIfDelivered !== false,
           spareDesi: spareDesiLimit
         });
@@ -434,6 +425,7 @@ function buildFields(tr) {
     AliciTelefon: readField(tr, map, HEADER_ALIASES.AliciTelefon),
     WebSiparisKodu: webSiparisKodu,
     SiparisMagazadan: siparisMagazadan(webSiparisKodu),
+    Magaza: siparisMagazaAdi(webSiparisKodu),
     TeslimatDurum: teslimatDurum,
     VarisSube: readField(tr, map, HEADER_ALIASES.VarisSube),
     VarisSubeTel: readField(tr, map, HEADER_ALIASES.VarisSubeTel),
@@ -459,9 +451,17 @@ const SK_COKLU_PAKET_UYARI_ESKI =
 const SK_COKLU_KURULUM = "Tüm paketleriniz ulaştıktan sonra kurulumu gerçekleştirebilirsiniz.";
 
 const SK_SIPARIS_MAGAZA = [
-  { prefix: "876", text: "Vivense'den" },
-  { prefix: "727", text: "Trendyol'dan" }
+  { prefix: "87", name: "Vivense", text: "Vivense'den" },
+  { prefix: "727", length: 16, name: "Trendyol", text: "Trendyol'dan" },
+  { prefix: "629", length: 14, name: "Hepsiburada", text: "Hepsiburada'dan" },
+  { prefix: "2", length: 12, exact: true, name: "n11", text: "n11'den" }
 ];
+
+// exact: the cell must hold only the code, so a date such as 2026-12-07 14:30 never matches.
+function kanalUyar(kanal, digits, text) {
+  if (kanal.exact && String(text).trim() !== digits) return false;
+  return digits.startsWith(kanal.prefix) && (!kanal.length || digits.length === kanal.length);
+}
 
 function magazaliKod(text, minLength) {
   const min = minLength || 6;
@@ -471,19 +471,30 @@ function magazaliKod(text, minLength) {
   if (joined.length >= min) checks.push(joined);
   for (const digits of checks) {
     for (const kanal of SK_SIPARIS_MAGAZA) {
-      if (digits.startsWith(kanal.prefix)) return digits;
+      if (kanalUyar(kanal, digits, text)) return digits;
     }
   }
   return "";
 }
 
-function siparisMagazadan(webSiparisKodu) {
+// Pazarama codes are 9 digits with no common prefix. They are recognised only in the order code
+// itself, never by magazaliKod, which scans every cell of a row.
+const SK_PAZARAMA = { name: "Pazarama", text: "Pazarama'dan" };
+
+function siparisKanali(webSiparisKodu) {
   const digits = magazaliKod(webSiparisKodu);
-  if (!digits) return "";
-  for (const kanal of SK_SIPARIS_MAGAZA) {
-    if (digits.startsWith(kanal.prefix)) return kanal.text;
-  }
-  return "";
+  if (digits) return SK_SIPARIS_MAGAZA.find((kanal) => kanalUyar(kanal, digits, webSiparisKodu)) || null;
+  return /^\d{9}$/.test(String(webSiparisKodu || "").trim()) ? SK_PAZARAMA : null;
+}
+
+function siparisMagazadan(webSiparisKodu) {
+  const kanal = siparisKanali(webSiparisKodu);
+  return kanal ? kanal.text : "";
+}
+
+function siparisMagazaAdi(webSiparisKodu) {
+  const kanal = siparisKanali(webSiparisKodu);
+  return kanal ? kanal.name : "";
 }
 
 function stampOrderCodes() {
@@ -755,7 +766,7 @@ function readWebSiparisKodu(tr, map, takipNo) {
     childRowValue(tr, aliases),
     apiCellText(tr, aliases)
   ];
-  const tagged = candidates.find((value) => magazaliKod(value));
+  const tagged = candidates.find((value) => siparisKanali(value));
   if (tagged) return tagged;
   const cells = [...(tr.cells || [])];
   const next = tr.nextElementSibling;
@@ -874,15 +885,9 @@ async function enrichPaketFields(fields, template) {
   return fields;
 }
 
-function toDisplayPhone(raw) {
-  if (!raw) return "";
-  let digits = String(raw).replace(/\D/g, "");
-  if (!digits) return "";
-  if (digits.startsWith("00")) digits = digits.slice(2);
-  if (digits.startsWith("90") && digits.length >= 12) digits = "0" + digits.slice(2);
-  if (digits.length === 10 && digits.startsWith("5")) digits = "0" + digits;
-  if (digits.length === 11 && digits.startsWith("05")) return digits;
-  return "";
+// wa.me redirects here and can turn emoji into U+FFFD on the way, so link to the target directly.
+function whatsAppUrl(phone, text) {
+  return `https://api.whatsapp.com/send/?phone=${phone}&text=${encodeURIComponent(text)}`;
 }
 
 function toWhatsAppPhone(raw) {
@@ -912,17 +917,21 @@ function fallbackCopy(text) {
   ta.remove();
 }
 
-function showToast(text, kind) {
+const SK_MARK = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="60 60 392 392" aria-hidden="true"><path fill="#111113" fill-rule="evenodd" d="M176.941 76.8C176.941 76.8 435.2 76.8 435.2 76.8C435.2 76.8 435.2 161.129 435.2 161.129C435.2 161.129 350.871 161.129 350.871 161.129C350.871 161.129 213.835 435.2 213.835 435.2C213.835 435.2 76.8 435.2 76.8 435.2C76.8 435.2 76.8 350.871 76.8 350.871C76.8 350.871 155.859 350.871 155.859 350.871C155.859 350.871 250.729 161.129 250.729 161.129C250.729 161.129 176.941 161.129 176.941 161.129C176.941 161.129 176.941 76.8 176.941 76.8Z"/><path fill="#15803D" fill-rule="evenodd" d="M292.894 350.871C292.894 350.871 403.577 350.871 403.577 350.871C403.577 350.871 403.577 435.2 403.577 435.2C403.577 435.2 250.729 435.2 250.729 435.2C250.729 435.2 292.894 350.871 292.894 350.871Z"/></svg>';
+const SK_WHATSAPP = '<svg viewBox="0 0 24 24" fill="#fff" aria-hidden="true"><path d="M20.463 3.488A11.815 11.815 0 0 0 12.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 0 0 5.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 0 0-3.48-8.413Z" /><path fill="#25D366" d="M12.051 21.785h-.004a9.87 9.87 0 0 1-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 0 1-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 0 1 2.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884Z" /><path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347Z" /></svg>';
+
+function showToast(text, kind, duration) {
   let el = document.getElementById("sk-toast");
   if (!el) {
     el = document.createElement("div");
     el.id = "sk-toast";
+    el.setAttribute("role", "status");
     document.body.appendChild(el);
   }
   el.className = "is-show" + (kind === "error" ? " is-error" : "");
   el.textContent = text;
   clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => el.classList.remove("is-show"), 2800);
+  showToast._t = setTimeout(() => el.classList.remove("is-show"), duration || 2800);
 }
 
 function ensureModal() {
@@ -934,14 +943,15 @@ function ensureModal() {
   overlay.innerHTML = `
     <div class="sk-mesaj-dialog" role="dialog" aria-modal="true">
       <div class="sk-mesaj-header">
+        ${SK_MARK}
         <strong>Müşteri mesajı</strong>
         <button type="button" class="sk-mesaj-close" aria-label="Kapat">&times;</button>
       </div>
       <div class="sk-mesaj-meta"></div>
       <textarea class="sk-mesaj-body" spellcheck="false"></textarea>
       <div class="sk-mesaj-actions">
-        <button type="button" class="sk-mesaj-copy">Kopyala</button>
-        <a class="sk-mesaj-wa" target="_blank" rel="noopener noreferrer">WhatsApp</a>
+        <button type="button" class="sk-btn sk-btn-primary sk-mesaj-copy">Kopyala</button>
+        <a class="sk-btn sk-mesaj-wa" target="_blank" rel="noopener noreferrer">${SK_WHATSAPP}WhatsApp'ta aç</a>
         <span class="sk-mesaj-status"></span>
       </div>
     </div>
@@ -966,7 +976,7 @@ function ensureModal() {
     const phone = link.getAttribute("data-phone");
     const text = overlay.querySelector(".sk-mesaj-body").value;
     if (phone) {
-      link.href = `https://wa.me/${phone}?text=${encodeURIComponent(text)}`;
+      link.href = whatsAppUrl(phone, text);
     }
   });
   document.addEventListener("keydown", (e) => {
@@ -998,12 +1008,12 @@ function ensureConfirm() {
   overlay.id = "sk-confirm-overlay";
   overlay.innerHTML = `
     <div class="sk-confirm-dialog" role="dialog" aria-modal="true">
-      <div class="sk-confirm-header">Uyarı</div>
+      <div class="sk-mesaj-header">${SK_MARK}<strong>Gönderi teslim edilmiş</strong></div>
       <p class="sk-confirm-text"></p>
       <div class="sk-confirm-actions">
-        <button type="button" class="sk-confirm-cancel" data-act="cancel">Vazgeç</button>
-        <button type="button" class="sk-confirm-skip" data-act="skip">Tekrar sorma</button>
-        <button type="button" class="sk-confirm-go" data-act="go">Evet, gönder</button>
+        <button type="button" class="sk-btn" data-act="cancel">Vazgeç</button>
+        <button type="button" class="sk-btn" data-act="skip">Tekrar sorma</button>
+        <button type="button" class="sk-btn sk-btn-primary" data-act="go">Evet, gönder</button>
       </div>
     </div>
   `;
@@ -1055,151 +1065,7 @@ function cacheKey(yazdirLink) {
   }
 }
 
-function collectMobiles(text) {
-  if (!text) return [];
-  const found = [];
-  const seen = new Set();
-  const matches = String(text).match(MOBILE_RE) || [];
-  for (const match of matches) {
-    const phone = toDisplayPhone(match);
-    if (phone && !seen.has(phone)) {
-      seen.add(phone);
-      found.push(phone);
-    }
-  }
-  return found;
-}
-
-function cepPhonesFromText(text, skip) {
-  const found = [];
-  const re = /cep\s+((?:\+90|0)?5\d{2}[\s./-]*\d{3}[\s./-]*\d{2}[\s./-]*\d{2})/gi;
-  let match;
-  while ((match = re.exec(text))) {
-    const phone = toDisplayPhone(match[1]);
-    if (phone && !skip.has(phone) && !found.includes(phone)) found.push(phone);
-  }
-  return found;
-}
-
-function pickAliciPhone(layout, exclude) {
-  const skip = new Set((exclude || []).map(toDisplayPhone).filter(Boolean));
-  const items = layout.items || [];
-  const pageWidth = layout.pageWidth || 0;
-  const text = layout.text || "";
-  const splitX = pageWidth ? pageWidth * 0.45 : 0;
-
-  const phones = [];
-  for (const item of items) {
-    for (const phone of collectMobiles(item.str)) {
-      if (!skip.has(phone)) phones.push({ phone, x: item.x, y: item.y });
-    }
-  }
-
-  const cepLabels = items.filter((item) => foldKey(item.str) === "cep" && item.x >= splitX);
-  const rightPhones = phones.filter((p) => p.x >= splitX);
-
-  function nearestRight(label, pool) {
-    let best = null;
-    let bestScore = Infinity;
-    for (const p of pool) {
-      if (p.x < label.x - 4) continue;
-      const dy = Math.abs(p.y - label.y);
-      if (dy > 28) continue;
-      const score = dy * 4 + (p.x - label.x);
-      if (score < bestScore) {
-        bestScore = score;
-        best = p;
-      }
-    }
-    return best;
-  }
-
-  for (const label of cepLabels) {
-    const hit = nearestRight(label, rightPhones);
-    if (hit) return hit.phone;
-  }
-  if (rightPhones.length) return rightPhones[0].phone;
-
-  const cepPhones = cepPhonesFromText(text, skip);
-  if (cepPhones.length >= 2) return cepPhones[cepPhones.length - 1];
-  return "";
-}
-
-async function extractPdfLayout(buffer) {
-  if (typeof pdfjsLib === "undefined") {
-    throw new Error("PDF okuyucu yüklenemedi");
-  }
-  const loading = pdfjsLib.getDocument({ data: buffer });
-  const pdf = await loading.promise;
-  const items = [];
-  let pageWidth = 0;
-  for (let i = 1; i <= pdf.numPages; i++) {
-    const page = await pdf.getPage(i);
-    const viewport = page.getViewport({ scale: 1 });
-    pageWidth = Math.max(pageWidth, viewport.width);
-    const content = await page.getTextContent();
-    for (const item of content.items) {
-      const str = (item.str || "").trim();
-      if (!str) continue;
-      items.push({
-        str,
-        x: item.transform[4],
-        y: item.transform[5]
-      });
-    }
-  }
-  return {
-    items,
-    pageWidth,
-    text: items.map((item) => item.str).join(" ")
-  };
-}
-
-async function fetchCiktiBuffer(url) {
-  const res = await fetch(url, { credentials: "include", cache: "no-store" });
-  if (!res.ok) {
-    throw new Error("Yazdır çıktısı alınamadı (" + res.status + ")");
-  }
-  const type = (res.headers.get("content-type") || "").toLowerCase();
-  const buffer = await res.arrayBuffer();
-  return { type, buffer };
-}
-
-function htmlToText(buffer) {
-  const decoder = new TextDecoder("utf-8");
-  const html = decoder.decode(buffer);
-  const doc = new DOMParser().parseFromString(html, "text/html");
-  return {
-    text: doc.body ? doc.body.innerText : html,
-    pdfSrc: (doc.querySelector("embed[src], object[data], iframe[src]") || {}).src
-      || (doc.querySelector("object") || {}).getAttribute?.("data")
-      || ""
-  };
-}
-
-async function phoneFromPdfUrl(url, exclude) {
-  const { type, buffer } = await fetchCiktiBuffer(url);
-  const looksPdf = type.includes("pdf") || (buffer.byteLength > 4 && String.fromCharCode(...new Uint8Array(buffer.slice(0, 4))) === "%PDF");
-
-  if (looksPdf) {
-    const layout = await extractPdfLayout(buffer);
-    return pickAliciPhone(layout, exclude);
-  }
-
-  const parsed = htmlToText(buffer);
-  const fromHtml = pickAliciPhone({ items: [], pageWidth: 0, text: parsed.text }, exclude);
-  if (fromHtml) return fromHtml;
-
-  if (parsed.pdfSrc) {
-    const nested = new URL(parsed.pdfSrc, url).href;
-    const nestedFetch = await fetchCiktiBuffer(nested);
-    const layout = await extractPdfLayout(nestedFetch.buffer);
-    return pickAliciPhone(layout, exclude);
-  }
-  return "";
-}
-
-async function resolvePhone(yazdirLink, fields) {
+async function resolvePhone(yazdirLink, fields, onError) {
   const key = cacheKey(yazdirLink);
   if (key && phoneCache.has(key)) return phoneCache.get(key);
 
@@ -1213,6 +1079,7 @@ async function resolvePhone(yazdirLink, fields) {
       phone = await phoneFromPdfUrl(url, exclude);
     } catch (err) {
       console.warn("SK PDF telefon", err);
+      if (onError) onError();
     }
   }
 
@@ -1239,13 +1106,15 @@ async function openMessage(yazdirLink) {
     const ok = await confirmDelivered(fields);
     if (!ok) return;
   }
-  const template = settings.template;
+  const spare = isSparePart(fields);
+  const template = spare ? settings.spareTemplate : settings.template;
   const overlay = ensureModal();
   const meta = overlay.querySelector(".sk-mesaj-meta");
   const body = overlay.querySelector(".sk-mesaj-body");
   const wa = overlay.querySelector(".sk-mesaj-wa");
 
   meta.textContent = [
+    spare && "Yedek parça",
     fields.Alici && `Alıcı: ${fields.Alici}`,
     fields.WebSiparisKodu && `Sipariş: ${fields.WebSiparisKodu}`,
     fields.SiparisMagazadan,
@@ -1280,7 +1149,7 @@ async function openMessage(yazdirLink) {
     const waPhone = toWhatsAppPhone(phone);
     if (waPhone) {
       wa.setAttribute("data-phone", waPhone);
-      wa.href = `https://wa.me/${waPhone}?text=${encodeURIComponent(body.value)}`;
+      wa.href = whatsAppUrl(waPhone, body.value);
       wa.classList.remove("is-disabled");
       wa.removeAttribute("aria-disabled");
       meta.textContent = [meta.textContent, `Tel: ${phone}`].filter(Boolean).join("  ·  ");
@@ -1313,6 +1182,272 @@ async function copyPhone(yazdirLink, button) {
   }
 }
 
+const SK_INNER_URL = "ceneyra-inner://yedek-parca";
+const SK_INNER_MAX_URL = 4000;
+const SK_INNER_PHONE_TIMEOUT = 15000;
+const SK_INNER_TOAST_MS = 6000;
+// Katlanmış başlık / veri anahtarları. Gönderici veya şube sütununa kaymamak için yalnız tam eşleşir.
+const SK_INNER_ALIASES = {
+  ad: ["alici", "aliciunvan", "aliciadi", "aliciadsoyad", "aliciadisoyadi", "alicikisikurum"],
+  adres: ["aliciadres", "aliciadresi", "aliciacikadres", "teslimatadres", "teslimatadresi"],
+  il: ["varisil", "varisili", "aliciil", "aliciili"],
+  ilce: ["varisilce", "varisilcesi", "aliciilce", "aliciilcesi"]
+};
+const innerBusy = new Set();
+let innerRequest = 0;
+
+// DataTables satır verisi yalnız sayfa dünyasından okunabilir (page-hook.js).
+function readRowData(tr, takipNo) {
+  let data = {};
+  try {
+    tr.setAttribute("data-sk-row-takip", takipNo);
+    tr.dispatchEvent(new CustomEvent("sk-read-row", { bubbles: true }));
+    data = JSON.parse(tr.getAttribute("data-sk-row") || "{}") || {};
+  } catch (err) {
+    data = {};
+  } finally {
+    tr.removeAttribute("data-sk-row");
+    tr.removeAttribute("data-sk-row-takip");
+  }
+  return data;
+}
+
+function fullCellString(td) {
+  const text = cellString(td);
+  if (!/(\.\.\.|…)$/.test(text)) return text;
+  const start = text.replace(/(\.\.\.|…)$/, "").trim();
+  const nodes = [td, ...td.querySelectorAll("[title], [data-original-title]")];
+  for (const node of nodes) {
+    const full = cleanCell(node.getAttribute("data-original-title") || node.getAttribute("title"));
+    if (full.length > start.length && full.startsWith(start)) return full;
+  }
+  return text;
+}
+
+function readExactField(tr, map, rowData, aliases) {
+  for (const alias of aliases) {
+    const value = cleanCell(rowData[alias]);
+    if (value) return value;
+  }
+  for (const alias of aliases) {
+    if (!(alias in map)) continue;
+    const value = fullCellString(cellAtColumn(tr, map[alias]));
+    if (value) return value;
+  }
+  const next = tr.nextElementSibling;
+  if (!next || !next.classList.contains("child")) return "";
+  const titles = [...next.querySelectorAll(".dtr-title")];
+  for (const alias of aliases) {
+    const title = titles.find((el) => foldKey(el.textContent || "") === alias);
+    const data = title && title.parentElement && title.parentElement.querySelector(".dtr-data");
+    const value = data ? cleanCell(data.textContent) : "";
+    if (value) return value;
+  }
+  return "";
+}
+
+function readShipment(tr) {
+  stampOrderCodes();
+  const fields = buildFields(tr);
+  const map = headerMap(tr.closest("table") || document.getElementById("dataTable"));
+  const takip = String(fields.TakipNo || "").replace(/\D/g, "");
+  const rowData = readRowData(tr, takip);
+  const kod = siparisKey(fields);
+  return {
+    fields,
+    takip,
+    kod: kod === "0" ? "" : kod,
+    ad: readExactField(tr, map, rowData, SK_INNER_ALIASES.ad),
+    adres: readExactField(tr, map, rowData, SK_INNER_ALIASES.adres),
+    il: readExactField(tr, map, rowData, SK_INNER_ALIASES.il),
+    ilce: readExactField(tr, map, rowData, SK_INNER_ALIASES.ilce)
+  };
+}
+
+function shipmentProblem(shipment) {
+  const missing = [
+    !shipment.takip && "takip no",
+    !shipment.ad && "alıcı adı",
+    !shipment.adres && "alıcı adresi"
+  ].filter(Boolean);
+  if (missing.length) return "Eksik alan: " + missing.join(", ");
+  if (shipment.takip.length > 30) return "Takip no 30 karakterden uzun";
+  if (shipment.ad.length > 150) return "Alıcı adı 150 karakterden uzun";
+  if (shipment.adres.length > 500) return "Alıcı adresi 500 karakterden uzun";
+  return "";
+}
+
+function buildInnerUrl(shipment, phone) {
+  const params = [
+    ["v", "1"],
+    ["takip", shipment.takip],
+    ["kod", shipment.kod.length <= 50 ? shipment.kod : ""],
+    ["ad", shipment.ad],
+    ["adres", shipment.adres],
+    ["il", shipment.il.length <= 50 ? shipment.il : ""],
+    ["ilce", shipment.ilce.length <= 50 ? shipment.ilce : ""],
+    ["tel", phone]
+  ];
+  return (
+    SK_INNER_URL +
+    "?" +
+    params
+      .filter((pair) => pair[1])
+      .map((pair) => pair[0] + "=" + encodeURIComponent(pair[1]))
+      .join("&")
+  );
+}
+
+function innerPhone(raw, fields) {
+  if (!raw || String(raw).indexOf("*") !== -1) return "";
+  const phone = toDisplayPhone(raw);
+  const branch = collectMobiles([fields.VarisSubeTel, fields.GonSubeTel].join(" / "));
+  return branch.indexOf(phone) === -1 ? phone : "";
+}
+
+async function lookupInnerPhone(yazdirLink, fields) {
+  const tablePhone = String(fields.AliciTelefon || "").indexOf("*") === -1 ? fields.AliciTelefon : "";
+  const safeFields = Object.assign({}, fields, { AliciTelefon: tablePhone });
+  // Çıktı adresi olmayan bağlantıda önbellek anahtarı satıra özgü değildir.
+  if (ciktiUrl(yazdirLink).indexOf("GonderilenKargoCiktisi") === -1) {
+    return { phone: innerPhone(tablePhone, fields), failed: false };
+  }
+  let failed = false;
+  let timer = 0;
+  try {
+    const raw = await Promise.race([
+      resolvePhone(yazdirLink, safeFields, () => {
+        failed = true;
+      }),
+      new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("timeout")), SK_INNER_PHONE_TIMEOUT);
+      })
+    ]);
+    return { phone: innerPhone(raw, fields), failed };
+  } catch (err) {
+    return { phone: innerPhone(tablePhone, fields), failed: true };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function closeInnerPanel() {
+  const panel = document.getElementById("sk-inner-panel");
+  if (!panel) return;
+  panel.classList.remove("is-open");
+  panel.querySelector(".sk-inner-link").removeAttribute("href");
+}
+
+function ensureInnerPanel() {
+  let panel = document.getElementById("sk-inner-panel");
+  if (panel) return panel;
+
+  panel = document.createElement("div");
+  panel.id = "sk-inner-panel";
+  panel.setAttribute("role", "dialog");
+  panel.innerHTML = `
+    <div class="sk-mesaj-header">
+      ${SK_MARK}
+      <strong>Inner'da yedek parça</strong>
+      <button type="button" class="sk-mesaj-close" aria-label="Kapat">&times;</button>
+    </div>
+    <div class="sk-mesaj-meta"></div>
+    <p class="sk-inner-text"></p>
+    <p class="sk-inner-warning"></p>
+    <div class="sk-mesaj-actions">
+      <a class="sk-btn sk-btn-primary sk-inner-link"></a>
+    </div>
+  `;
+  document.body.appendChild(panel);
+
+  panel.addEventListener("click", (e) => e.stopPropagation());
+  panel.querySelector(".sk-mesaj-close").addEventListener("click", closeInnerPanel);
+  panel.querySelector(".sk-inner-link").addEventListener("click", () => setInnerPanelState(panel, true));
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeInnerPanel();
+  });
+  return panel;
+}
+
+function setInnerPanelState(panel, launched) {
+  panel.querySelector(".sk-inner-text").textContent = launched
+    ? "Açma isteği gönderildi. Hiçbir şey açılmadıysa bu bilgisayara Ceneyra Inner'ı kurun veya yüklü sürümü güncelleyin."
+    : "Bağlantı hazır. Ceneyra Inner'ı açmak için aşağıdaki düğmeye tıklayın.";
+  panel.querySelector(".sk-inner-link").textContent = launched ? "Tekrar dene" : "Inner'da aç";
+}
+
+function launchInner(url) {
+  const link = document.createElement("a");
+  link.href = url;
+  link.style.display = "none";
+  link.addEventListener("click", (e) => e.stopPropagation());
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
+function presentInner(url, shipment, warning) {
+  const panel = ensureInnerPanel();
+  panel.querySelector(".sk-mesaj-meta").textContent = `Alıcı: ${shipment.ad}  ·  Takip: ${shipment.takip}`;
+  panel.querySelector(".sk-inner-warning").textContent = warning;
+  panel.querySelector(".sk-inner-link").href = url;
+  const active = !!(navigator.userActivation && navigator.userActivation.isActive);
+  if (active) launchInner(url);
+  setInnerPanelState(panel, active);
+  panel.classList.add("is-open");
+}
+
+async function openSparePart(yazdirLink, button) {
+  const tr = yazdirLink.closest("tr");
+  if (!tr) return;
+  let shipment;
+  try {
+    shipment = readShipment(tr);
+  } catch (err) {
+    showToast("Gönderi bilgileri okunamadı", "error", SK_INNER_TOAST_MS);
+    return;
+  }
+  const problem = shipmentProblem(shipment);
+  if (problem) {
+    showToast("Inner açılamadı. " + problem, "error", SK_INNER_TOAST_MS);
+    return;
+  }
+  if (innerBusy.has(shipment.takip)) {
+    showToast("Telefon alınıyor, lütfen bekleyin");
+    return;
+  }
+
+  const request = ++innerRequest;
+  const label = button.querySelector("span") || button;
+  const original = label.textContent;
+  innerBusy.add(shipment.takip);
+  button.setAttribute("aria-busy", "true");
+  label.textContent = "Alınıyor...";
+  closeInnerPanel();
+  try {
+    const result = await lookupInnerPhone(yazdirLink, shipment.fields);
+    // Bu sırada başka satır seçildiyse eski sonuç açılmaz.
+    if (request !== innerRequest) return;
+    const url = buildInnerUrl(shipment, result.phone);
+    if (url.length > SK_INNER_MAX_URL) {
+      showToast("Inner açılamadı. Bağlantı " + SK_INNER_MAX_URL + " karakterden uzun", "error", SK_INNER_TOAST_MS);
+      return;
+    }
+    let warning = "";
+    if (!result.phone) {
+      warning = (result.failed ? "Telefon sorgusu başarısız oldu." : "Telefon bulunamadı.") + " Inner'da telefonu elle yazın.";
+      showToast(warning, "error", SK_INNER_TOAST_MS);
+    }
+    presentInner(url, shipment, warning);
+  } catch (err) {
+    showToast("Inner bağlantısı hazırlanamadı", "error", SK_INNER_TOAST_MS);
+  } finally {
+    innerBusy.delete(shipment.takip);
+    button.removeAttribute("aria-busy");
+    label.textContent = original;
+  }
+}
+
 function isYazdirLink(el) {
   if (!el || el.tagName !== "A") return false;
   if (el.classList.contains("sk-action-btn")) return false;
@@ -1338,7 +1473,7 @@ function injectButtons(root) {
 
     const msgBtn = document.createElement("button");
     msgBtn.type = "button";
-    msgBtn.className = "btn btn-default sk-action-btn";
+    msgBtn.className = "sk-btn sk-btn-primary sk-action-btn";
     msgBtn.textContent = "Mesaj Kopyala";
     msgBtn.addEventListener("click", (e) => {
       e.preventDefault();
@@ -1348,7 +1483,7 @@ function injectButtons(root) {
 
     const telBtn = document.createElement("button");
     telBtn.type = "button";
-    telBtn.className = "btn btn-default sk-action-btn sk-tel-btn";
+    telBtn.className = "sk-btn sk-action-btn";
     telBtn.textContent = "Telefon Kopyala";
     telBtn.addEventListener("click", (e) => {
       e.preventDefault();
@@ -1356,8 +1491,19 @@ function injectButtons(root) {
       copyPhone(a, telBtn);
     });
 
+    const innerBtn = document.createElement("button");
+    innerBtn.type = "button";
+    innerBtn.className = "sk-btn sk-action-btn";
+    innerBtn.innerHTML = SK_MARK + "<span>Inner'da yedek parça</span>";
+    innerBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openSparePart(a, innerBtn);
+    });
+
     wrap.appendChild(msgBtn);
     wrap.appendChild(telBtn);
+    wrap.appendChild(innerBtn);
     a.insertAdjacentElement("afterend", wrap);
     ensureCellBar(a.parentElement);
   });
@@ -1380,14 +1526,53 @@ function ensureCellBar(td) {
   td.appendChild(bar);
 }
 
-function findHorizontalScroller(element) {
-  for (let node = element && element.parentElement; node && node !== document.body; node = node.parentElement) {
-    const overflowX = getComputedStyle(node).overflowX;
-    if ((overflowX === "auto" || overflowX === "scroll") && node.scrollWidth > node.clientWidth + 1) {
-      return node;
+function pagerScore(el) {
+  return el.querySelectorAll("li, a, button").length;
+}
+
+function settlePagination(wrapper, table) {
+  document.querySelectorAll(".sk-pagination-shell").forEach((shell) => {
+    while (shell.firstChild) wrapper.appendChild(shell.firstChild);
+    shell.remove();
+  });
+
+  const pagers = [
+    ...new Set([...wrapper.querySelectorAll(".dataTables_paginate"), ...document.querySelectorAll("#dataTable_paginate")]),
+  ];
+  const below = pagers.filter(
+    (el) => (table.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) === Node.DOCUMENT_POSITION_FOLLOWING
+  );
+  if (!below.length) return;
+
+  let keep = below[0];
+  below.forEach((el) => {
+    const score = pagerScore(el);
+    const best = pagerScore(keep);
+    if (score > best) keep = el;
+    else if (score === best && el.getAttribute("data-sk-live-paginate") === "1") keep = el;
+  });
+
+  below.forEach((el) => {
+    if (el === keep) {
+      if (el.hasAttribute("data-sk-hidden-pager")) {
+        el.removeAttribute("data-sk-hidden-pager");
+        el.style.removeProperty("display");
+      }
+      return;
     }
-  }
-  return element.closest(".portlet-body") || element.closest(".table-responsive");
+    el.setAttribute("data-sk-hidden-pager", "1");
+    el.style.setProperty("display", "none", "important");
+  });
+}
+
+function ensureTableScroller(table) {
+  const parent = table.parentElement;
+  if (parent && parent.classList.contains("sk-table-scroll")) return parent;
+  const box = document.createElement("div");
+  box.className = "sk-table-scroll";
+  table.parentNode.insertBefore(box, table);
+  box.appendChild(table);
+  return box;
 }
 
 function setupTableChrome() {
@@ -1396,67 +1581,39 @@ function setupTableChrome() {
   const wrapper = document.getElementById("dataTable_wrapper") || table.closest(".dataTables_wrapper");
   if (!wrapper) return;
 
-  const nested = table.closest(".sk-table-scroll");
-  if (nested) {
-    nested.parentNode.insertBefore(table, nested);
-    nested.remove();
-  }
+  document.querySelectorAll(".sk-hscroll-top").forEach((el) => {
+    if (!el.nextElementSibling || !el.nextElementSibling.classList.contains("sk-table-scroll")) el.remove();
+  });
 
-  const scroller = findHorizontalScroller(table);
-  if (!scroller) return;
+  const scroller = ensureTableScroller(table);
 
-  let top = scroller.querySelector(":scope > .sk-hscroll-top");
-  if (!top) {
+  let top = scroller.previousElementSibling;
+  if (!top || !top.classList.contains("sk-hscroll-top")) {
     top = document.createElement("div");
     top.className = "sk-hscroll-top";
     top.setAttribute("aria-hidden", "true");
     const innerEl = document.createElement("div");
     innerEl.className = "sk-hscroll-inner";
     top.appendChild(innerEl);
-  }
-  if (scroller.firstElementChild !== top) {
-    scroller.insertBefore(top, scroller.firstChild);
+    scroller.parentNode.insertBefore(top, scroller);
   }
 
-  const controlsParent = scroller.parentElement;
-  if (!controlsParent) return;
-  let paginationShell = controlsParent.querySelector(":scope > .sk-pagination-shell");
-  if (!paginationShell) {
-    paginationShell = document.createElement("div");
-    paginationShell.className = "sk-pagination-shell";
-    scroller.insertAdjacentElement("afterend", paginationShell);
-  }
-  const paginate = document.getElementById("dataTable_paginate");
-  if (paginate && paginate.parentElement !== paginationShell) {
-    paginate.style.position = "";
-    paginate.style.left = "";
-    paginationShell.appendChild(paginate);
-  }
+  stampOrderCodes();
+  settlePagination(wrapper, table);
 
   const inner = top.querySelector(".sk-hscroll-inner");
   const syncSize = () => {
-    const visible = scroller.clientWidth;
     const full = Math.max(table.scrollWidth, table.offsetWidth);
-    top.style.width = visible + "px";
     inner.style.width = full + "px";
+    top.hidden = full <= scroller.clientWidth + 1;
   };
 
-  let lock = false;
   top.onscroll = () => {
-    if (lock) return;
-    lock = true;
     if (scroller.scrollLeft !== top.scrollLeft) scroller.scrollLeft = top.scrollLeft;
-    lock = false;
   };
-  const syncTopPosition = () => {
-    const scrollLeft = scroller.scrollLeft;
-    const liveTop = scroller.querySelector(":scope > .sk-hscroll-top");
-    if (liveTop && liveTop.scrollLeft !== scrollLeft) liveTop.scrollLeft = scrollLeft;
+  scroller.onscroll = () => {
+    if (top.scrollLeft !== scroller.scrollLeft) top.scrollLeft = scroller.scrollLeft;
   };
-  if (!scroller.dataset.skScrollBound) {
-    scroller.dataset.skScrollBound = "1";
-    scroller.addEventListener("scroll", syncTopPosition, { passive: true });
-  }
 
   if (!scroller.dataset.skResizeBound) {
     scroller.dataset.skResizeBound = "1";
@@ -1468,7 +1625,7 @@ function setupTableChrome() {
     window.addEventListener("resize", syncSize);
   }
   syncSize();
-  syncTopPosition();
+  top.scrollLeft = scroller.scrollLeft;
 }
 
 function startObserver() {

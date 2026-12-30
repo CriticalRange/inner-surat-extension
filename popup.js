@@ -2,6 +2,14 @@ const templateEl = document.getElementById("template");
 const statusEl = document.getElementById("status");
 const chipsEl = document.getElementById("chips");
 
+const tabEls = [...document.querySelectorAll(".tab")];
+const DEFAULT_TEMPLATES = {
+  template: SK_DEFAULT_TEMPLATE,
+  spareTemplate: SK_DEFAULT_SPARE_TEMPLATE
+};
+const drafts = { ...DEFAULT_TEMPLATES };
+let activeTemplate = "template";
+
 let savedSel = { start: 0, end: 0, scroll: 0 };
 
 function rememberCaret() {
@@ -11,6 +19,23 @@ function rememberCaret() {
     scroll: templateEl.scrollTop
   };
 }
+
+function selectTemplate(key) {
+  if (key === activeTemplate) return;
+  drafts[activeTemplate] = templateEl.value;
+  activeTemplate = key;
+  templateEl.value = drafts[key];
+  templateEl.scrollTop = 0;
+  templateEl.setSelectionRange(0, 0);
+  rememberCaret();
+  tabEls.forEach((tab) => {
+    tab.setAttribute("aria-selected", String(tab.dataset.template === key));
+  });
+}
+
+tabEls.forEach((tab) => {
+  tab.addEventListener("click", () => selectTemplate(tab.dataset.template));
+});
 
 function flash(text) {
   statusEl.textContent = text;
@@ -32,12 +57,17 @@ function normalizeSpareDesi(value) {
 function load() {
   chrome.storage.sync.get(
     {
-      template: SK_DEFAULT_TEMPLATE,
+      ...DEFAULT_TEMPLATES,
       warnIfDelivered: SK_DEFAULT_WARN_IF_DELIVERED,
       spareDesi: SK_DEFAULT_SPARE_DESI
     },
     (result) => {
-      templateEl.value = result.template || SK_DEFAULT_TEMPLATE;
+      const stored = result.template || SK_DEFAULT_TEMPLATE;
+      const template = migratePlanlananTemplate(stored);
+      drafts.template = template;
+      drafts.spareTemplate = result.spareTemplate || SK_DEFAULT_SPARE_TEMPLATE;
+      templateEl.value = drafts[activeTemplate];
+      if (template !== stored) chrome.storage.sync.set({ template });
       warnEl.checked = result.warnIfDelivered !== false;
       spareEl.value = String(normalizeSpareDesi(result.spareDesi));
       savedSel = { start: 0, end: 0, scroll: 0 };
@@ -91,9 +121,10 @@ spareEl.addEventListener("change", saveSpareDesi);
 document.getElementById("save").addEventListener("click", () => {
   const spareDesi = normalizeSpareDesi(spareEl.value);
   spareEl.value = String(spareDesi);
+  drafts[activeTemplate] = templateEl.value;
   chrome.storage.sync.set(
     {
-      template: templateEl.value,
+      ...drafts,
       warnIfDelivered: warnEl.checked,
       spareDesi
     },
@@ -102,8 +133,10 @@ document.getElementById("save").addEventListener("click", () => {
 });
 
 document.getElementById("reset").addEventListener("click", () => {
-  templateEl.value = SK_DEFAULT_TEMPLATE;
-  chrome.storage.sync.set({ template: SK_DEFAULT_TEMPLATE }, () => flash("Varsayılan yüklendi"));
+  const value = DEFAULT_TEMPLATES[activeTemplate];
+  drafts[activeTemplate] = value;
+  templateEl.value = value;
+  chrome.storage.sync.set({ [activeTemplate]: value }, () => flash("Varsayılan yüklendi"));
 });
 
 const contactedCountEl = document.getElementById("contactedCount");
@@ -125,5 +158,99 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes.contactedSiparis) refreshContactedCount();
 });
 
+const keepSessionEl = document.getElementById("keepSession");
+const sessionStateEl = document.getElementById("sessionState");
+
+function clock(time) {
+  return new Date(time).toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" });
+}
+
+function showSession() {
+  chrome.storage.local.get({ keepSession: true, panelSession: null }, ({ keepSession, panelSession }) => {
+    keepSessionEl.checked = keepSession;
+    const session = panelSession || {};
+    sessionStateEl.dataset.tone = !keepSession || !session.checkedAt ? "neutral"
+      : session.state === "open" ? "good" : session.state === "closed" ? "error" : "pending";
+    if (!keepSession) sessionStateEl.textContent = "Kapalı: panel bir süre sonra çıkış yapabilir";
+    else if (!session.checkedAt) sessionStateEl.textContent = "Henüz bakılmadı";
+    else if (session.state === "closed") sessionStateEl.textContent = "Oturum kapandı, panele yeniden giriş yapın";
+    else if (session.state === "open") {
+      sessionStateEl.textContent = `Oturum açık (${clock(session.openSince)} beri), son kontrol ${clock(session.checkedAt)}`;
+    } else sessionStateEl.textContent = `Panel ${clock(session.checkedAt)} kontrolünde cevap vermedi, yeniden denenecek`;
+  });
+}
+
+keepSessionEl.addEventListener("change", () => {
+  chrome.storage.local.set({ keepSession: keepSessionEl.checked });
+});
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && (changes.panelSession || changes.keepSession)) showSession();
+});
+
+const innerLinksEl = document.getElementById("innerLinks");
+const innerConnectEl = document.getElementById("innerConnect");
+const innerStatusEl = document.getElementById("innerStatus");
+
+function linkState(link) {
+  if (link.error) return link.error;
+  const saved = link.savedAt ? `, son aktarım ${clock(link.savedAt)}` : "";
+  return (link.waiting ? `${link.waiting} gönderi numara bekliyor` : "Bütün numaralar aktarıldı") + saved;
+}
+
+function showInnerLinks() {
+  chrome.storage.local.get({ innerLinks: [] }, ({ innerLinks }) => {
+    innerLinksEl.replaceChildren(...innerLinks.map((link) => {
+      const item = document.createElement("li");
+      const text = document.createElement("span");
+      const title = document.createElement("span");
+      title.className = "setting-title";
+      title.textContent = link.company || "Şirket";
+      const state = document.createElement("span");
+      state.className = "setting-sub";
+      state.dataset.tone = link.error ? "error" : link.waiting ? "pending" : "good";
+      state.textContent = linkState(link);
+      text.append(title, state);
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "secondary";
+      remove.textContent = "Kaldır";
+      remove.setAttribute("aria-label", `${title.textContent} bağlantısını kaldır`);
+      remove.addEventListener("click", () => {
+        chrome.storage.local.get({ innerLinks: [] }, (saved) => {
+          chrome.storage.local.set({ innerLinks: saved.innerLinks.filter((other) => other.code !== link.code) });
+        });
+      });
+      item.append(text, remove);
+      return item;
+    }));
+  });
+}
+
+// Inner açılınca bu pencere kapanır; bağlanmayı arka plan sürdürür, sonuç storage üzerinden ekrana gelir.
+const CONNECT_WAIT = 3 * 60000;
+
+function showInnerConnect() {
+  chrome.storage.local.get({ innerConnect: null }, ({ innerConnect }) => {
+    const recent = innerConnect && Date.now() - innerConnect.at < CONNECT_WAIT;
+    innerStatusEl.textContent = recent ? innerConnect.text : "";
+  });
+}
+
+innerConnectEl.addEventListener("click", () => {
+  chrome.runtime.sendMessage({ type: "skInnerBaglan" }).catch(() => {});
+});
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+  if (changes.innerLinks) showInnerLinks();
+  if (changes.innerConnect) showInnerConnect();
+});
+
+document.getElementById("version").textContent = chrome.runtime.getManifest().version;
+
 load();
+showSession();
+showInnerLinks();
+showInnerConnect();
+// Pencere açılınca durum tazelenir; sonuç storage üzerinden ekrana gelir.
+chrome.runtime.sendMessage({ type: "skOturumYokla" }).catch(() => {});
 refreshContactedCount();

@@ -46,6 +46,11 @@
       .toLocaleLowerCase("tr-TR")
       .replace(/ı/g, "i")
       .replace(/İ/g, "i")
+      .replace(/ş/g, "s")
+      .replace(/ğ/g, "g")
+      .replace(/ç/g, "c")
+      .replace(/ö/g, "o")
+      .replace(/ü/g, "u")
       .replace(/[^a-z0-9]/g, "");
   }
 
@@ -62,6 +67,8 @@
     if (typeof value === "object") {
       if (typeof value.display === "string" || typeof value.display === "number") return textOf(value.display);
       if (typeof value["@data-order"] === "string") return textOf(value["@data-order"]);
+      if (typeof value.value === "string" || typeof value.value === "number") return textOf(value.value);
+      if (typeof value._ === "string" || typeof value._ === "number") return textOf(value._);
       return "";
     }
     const html = String(value);
@@ -149,8 +156,15 @@
       return "";
     }
     const keys = Object.keys(data);
+    // Prefer the exact Sürat field before broader aliases such as SiparisNo.
     for (let i = 0; i < keys.length; i++) {
-      if (!matches(fold(keys[i]))) continue;
+      if (fold(keys[i]) !== "websipariskodu") continue;
+      const text = textOf(data[keys[i]]);
+      if (text) return text;
+    }
+    for (let i = 0; i < keys.length; i++) {
+      const key = fold(keys[i]);
+      if (key !== "websipariskodu" && key !== "websiparisno" && key !== "sipariskodu") continue;
       const text = textOf(data[keys[i]]);
       if (text) return text;
     }
@@ -229,20 +243,36 @@
   function stampSettings(settings) {
     const colIndex = columnIndex(settings);
     const ao = settings.aoData || [];
-    const sourceRows = [];
     for (let i = 0; i < ao.length; i++) {
       const row = ao[i];
-      if (!row || !row.nTr) continue;
+      if (!row) continue;
       const fromKey = codeFromData(row._aData);
       const fromCol = colIndex >= 0 ? valueFrom(settings, row._aData, colIndex) : "";
       const fromCell = colIndex >= 0 && row.anCells ? cellValue(row.anCells[colIndex]) : "";
       const code = fromKey || fromCol || fromCell;
-      if (code && !matches(fold(code))) row.nTr.setAttribute("data-sk-websiparis", code);
-      sourceRows.push(row.nTr);
+      if (row.nTr) {
+        if (code && !matches(fold(code))) row.nTr.setAttribute("data-sk-websiparis", code);
+        else row.nTr.removeAttribute("data-sk-websiparis");
+      }
     }
     const wrapper = settings.nTableWrapper || (settings.nTable && settings.nTable.closest(".dataTables_wrapper, .dt-container"));
     if (!wrapper) return;
-    copyCode(sourceRows, tablesNear(settings.nTable), tableWidth(settings.nTable));
+    const sourceRows = bodyRows(settings.nTable);
+    copyCode(sourceRows, tablesNear(settings.nTable).filter((table) => table !== settings.nTable), tableWidth(settings.nTable));
+  }
+
+  function hookDataTables(settings) {
+    const callbacks = settings && settings.aoDrawCallback;
+    if (!callbacks || settings.__skOrderDrawHook) return;
+    settings.__skOrderDrawHook = true;
+    const callback = function () {
+      setTimeout(stamp, 0);
+    };
+    const api = settings.oInstance;
+    if (api && api.fnSettings && api.fnSettings() === settings && api.on) {
+      try { api.on("draw", callback); return; } catch (err) { /* use legacy callback list */ }
+    }
+    callbacks.push({ fn: callback, sName: "SKOrderCodeStamp" });
   }
 
   function labelOf(el) {
@@ -353,7 +383,10 @@
     const joined = groups.join("");
     if (joined.length >= 6) checks.push(joined);
     for (let i = 0; i < checks.length; i++) {
-      if (checks[i].indexOf("876") === 0 || checks[i].indexOf("727") === 0) return checks[i];
+      if (checks[i].indexOf("87") === 0) return checks[i];
+      if (checks[i].length === 16 && checks[i].indexOf("727") === 0) return checks[i];
+      if (checks[i].length === 14 && checks[i].indexOf("629") === 0) return checks[i];
+      if (checks[i].length === 12 && checks[i].indexOf("2") === 0 && String(text).trim() === checks[i]) return checks[i];
     }
     return "";
   }
@@ -392,7 +425,6 @@
       if (stamped) column = hit.index;
     });
     if (column < 0 && hits.length) column = hits[0].index;
-    if (!document.querySelector("[data-sk-websiparis]")) stampWidestRows(tablesNear(document.getElementById("dataTable")));
     return { column: column };
   }
 
@@ -433,22 +465,42 @@
 
   let lastReported = "";
 
+  function markLivePagination() {
+    document.querySelectorAll("[data-sk-live-paginate]").forEach((el) => {
+      el.removeAttribute("data-sk-live-paginate");
+    });
+    const seen = new Set();
+    settingsList().forEach((settings) => {
+      if (!settings || seen.has(settings)) return;
+      seen.add(settings);
+      const table = settings.nTable;
+      if (table && table.id && table.id !== "dataTable") return;
+      const nodes = settings.aanFeatures && settings.aanFeatures.p;
+      if (!nodes || !nodes.length) return;
+      const node = nodes[nodes.length - 1];
+      if (node && node.setAttribute) node.setAttribute("data-sk-live-paginate", "1");
+    });
+  }
+
   function stamp() {
     const status = { columns: [], error: "", stamped: 0 };
     try {
+      markLivePagination();
       const seen = new Set();
       settingsList().forEach((settings) => {
         if (!settings || seen.has(settings)) return;
         seen.add(settings);
+        hookDataTables(settings);
         status.columns = status.columns.concat(columnNames(settings));
         stampSettings(settings);
       });
-      const dom = stampFromDocument();
+      const dom = seen.size ? { column: -1 } : stampFromDocument();
       if (dom.column >= 0) status.columns.push("kolon " + dom.column);
       if (!status.columns.length) status.columns = headerSample();
       status.stamped = document.querySelectorAll("[data-sk-websiparis]").length;
       if (!status.stamped) {
-        status.error = dom.column >= 0 ? "sipariş kolonu boş" : status.columns.length ? "sipariş kolonu yok" : "başlık bulunamadı";
+        const hasRows = [...seen].some((settings) => (settings.aoData || []).length > 0);
+        if (hasRows) status.error = "sipariş kodu bulunamadı";
       }
     } catch (err) {
       status.error = (err && (err.stack || err.message)) || String(err);
@@ -458,7 +510,72 @@
     const line = status.error ? status.error + "|" + (status.columns || []).join(",") : "";
     if (!line || line === lastReported) return;
     lastReported = line;
-    console.error("SK sipariş", status.error, status.columns);
+    console.log("SK sipariş", status.error, status.columns);
+  }
+
+  // Alıcı adresi dış kaynaklıdır; HTML yalnız etkisiz belgede ayrıştırılır.
+  function plainText(value) {
+    if (typeof value === "string" && /<[a-z\/!]/i.test(value)) {
+      const doc = new DOMParser().parseFromString(value, "text/html");
+      return (doc.body.textContent || "").replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+    }
+    if (typeof value === "string") return value.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+    if (value && typeof value === "object") {
+      const inner = [value.display, value.value, value._].find((item) => typeof item === "string" || typeof item === "number");
+      return inner == null ? "" : plainText(String(inner));
+    }
+    return typeof value === "number" ? String(value) : "";
+  }
+
+  function rowValues(settings, row) {
+    const values = {};
+    const add = (name, value) => {
+      const key = fold(name);
+      if (!key || values[key]) return;
+      const text = plainText(value);
+      if (text) values[key] = text;
+    };
+    const data = row._aData;
+    if (data && typeof data === "object" && !Array.isArray(data)) {
+      Object.keys(data).forEach((key) => add(key, data[key]));
+    }
+    (settings.aoColumns || []).forEach((col, index) => {
+      if (!col) return;
+      const field = columnField(col);
+      let value = data ? data[Array.isArray(data) ? index : field] : "";
+      if (!plainText(value) && row.anCells && row.anCells[index]) value = row.anCells[index].textContent;
+      add(col.nTh ? col.nTh.textContent : "", value);
+      add(col.sTitle || "", value);
+      add(field, value);
+    });
+    return values;
+  }
+
+  // İstenen tek satırın verisini içerik betiğine aktarır; öznitelik hemen okunup silinir.
+  function readRow(event) {
+    const tr = event.target;
+    if (!tr || tr.tagName !== "TR") return;
+    try {
+      const takip = tr.getAttribute("data-sk-row-takip") || "";
+      let exact = null;
+      const sameTakip = [];
+      settingsList().forEach((settings) => {
+        (settings.aoData || []).forEach((row) => {
+          if (!row || exact) return;
+          if (row.nTr === tr) {
+            exact = rowValues(settings, row);
+          } else if (takip && settings.nTable && settings.nTable.id === "dataTable") {
+            const values = rowValues(settings, row);
+            const own = String(values.takipno || values.kargotakipno || "").replace(/\D/g, "");
+            if (own === takip) sameTakip.push(values);
+          }
+        });
+      });
+      const values = exact || (sameTakip.length === 1 ? sameTakip[0] : null);
+      if (values) tr.setAttribute("data-sk-row", JSON.stringify(values));
+    } catch (err) {
+      /* içerik betiği tablo hücrelerinden okur */
+    }
   }
 
   function markHook() {
@@ -469,4 +586,5 @@
   if (document.documentElement) markHook();
   else document.addEventListener("DOMContentLoaded", markHook);
   document.addEventListener("sk-stamp-orders", stamp);
+  document.addEventListener("sk-read-row", readRow);
 })();

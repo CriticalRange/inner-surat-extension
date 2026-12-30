@@ -20,8 +20,31 @@ Değerlendirmeniz, hem bizim için büyük önem taşımakta hem de diğer müş
 
 Şimdiden iyi günlerde kullanmanızı diler, bizi tercih ettiğiniz için teşekkür ederiz.`;
 
+const SK_DEFAULT_SPARE_TEMPLATE = `Merhaba {{Alici}},
+{{SiparisMagazadan}} almış olduğunuz mobilya ürününüzün yedek parçasıyla ilgili sizinle iletişime geçmek istedik. Ben satış temsilciniz Hasan.
+
+Yedek parçanız Sürat Kargo'ya teslim edilmiştir.
+
+Takip no: {{TakipNo}}
+Kargo takip: {{TakipLink}}
+
+{{TekrarGidisUyarisi}}
+
+{{PlanlananTeslimCumlesi}}
+
+Yedek parçanız ulaştıktan sonra herhangi bir sorun yaşamanız durumunda, bu numara üzerinden bizimle hemen iletişime geçebilirsiniz.
+
+Anlayışınız için teşekkür eder, iyi günler dileriz.`;
+
 const SK_DEFAULT_WARN_IF_DELIVERED = true;
 const SK_DEFAULT_SPARE_DESI = 10;
+
+function migratePlanlananTemplate(template) {
+  return String(template || "").replace(
+    /^[^\S\n]*(?:Kargo tarafından planlanan teslim tarihi|Planlanan teslim tarihi)[^\S\n]*:[^\S\n]*\*?[^\S\n]*\{\{[^\S\n]*PlanlananTeslimTarihi[^\S\n]*\}\}(?:[^\S\n]*\{\{[^\S\n]*PlanlananTeslimGunu[^\S\n]*\}\})?[^\S\n]*\*?[^\S\n]*$/gim,
+    "{{PlanlananTeslimCumlesi}}"
+  );
+}
 
 const SK_PLACEHOLDERS = [
   "TakipNo",
@@ -32,6 +55,7 @@ const SK_PLACEHOLDERS = [
   "PaketCumlesi",
   "SiparisCumlesi",
   "SiparisMagazadan",
+  "Magaza",
   "CokluPaketUyarisi",
   "Alici",
   "AliciTelefon",

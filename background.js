@@ -1,3 +1,5 @@
+importScripts("session.js", "collect.js", "update.js");
+
 const SK_TAKIP_URL = "https://www.suratkargo.com.tr/KargoTakip/?kargotakipno=";
 
 function parsePaketSayisi(html) {
