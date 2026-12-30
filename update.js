@@ -27,7 +27,7 @@ async function applyFolderUpdate() {
   const { updateTried, innerConnect } = await chrome.storage.local.get({ updateTried: null, innerConnect: null });
   if (updateTried && updateTried.version === version && Date.now() - updateTried.at < SK_UPDATE_RETRY) return;
   const connecting = innerConnect && innerConnect.state === "waiting" && Date.now() - innerConnect.at < SK_CONNECT_WAIT;
-  if (collecting || connecting) return;
+  if (readers || connecting) return;
   const tabs = await chrome.tabs.query({ url: SK_LIST_PAGES });
   if (await isReadingList(tabs)) return;
   await chrome.storage.local.set({ updateTried: { version, at: Date.now() }, refreshTabs: tabs.map((tab) => tab.id) });

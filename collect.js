@@ -19,6 +19,7 @@ const SK_MAX_ERRORS = 3;
 // Son iki gün her turda, daha eski bekleyenler yarım saatte bir aranır.
 const SK_FULL_SCAN = 30 * 60000;
 const SK_DAY = 86400000;
+const SK_SCAN_DAYS = 14;
 // Kullanıcı Chrome'un sorusunu onaylayıp Inner açılana kadar beklenir.
 const SK_CONNECT_WAIT = 2 * 60000;
 const SK_CONNECT_EVERY = 2000;
@@ -91,7 +92,7 @@ async function panelRows(day) {
 function scanDays(waiting, full) {
   const now = Date.now();
   const oldest = Math.min(...waiting.map((item) => Date.parse(item.created) || now));
-  const back = full ? Math.min(14, Math.ceil((now - oldest) / SK_DAY)) : 1;
+  const back = full ? Math.min(SK_SCAN_DAYS, Math.ceil((now - oldest) / SK_DAY)) : 1;
   return Array.from({ length: back + 1 }, (_, index) => panelDate(now - index * SK_DAY));
 }
 
@@ -111,14 +112,32 @@ function matchRows(rows, waiting) {
   });
 }
 
-async function readPhone(row) {
-  if (!await chrome.offscreen.hasDocument()) {
-    await chrome.offscreen.createDocument({
-      url: "offscreen.html",
-      reasons: ["DOM_PARSER", "WORKERS"],
-      justification: "Panelin Yazdır PDF'inden alıcı telefonunu okumak"
-    });
+let readers = 0;
+let readerOpening = null;
+
+/** PDF okuyucusu, onu kullanan son iş bitince kapanır. */
+async function withReader(job) {
+  readers += 1;
+  try {
+    return await job();
+  } finally {
+    readers -= 1;
+    if (await chrome.offscreen.hasDocument() && !readers) await chrome.offscreen.closeDocument();
   }
+}
+
+async function openReader() {
+  if (await chrome.offscreen.hasDocument()) return;
+  readerOpening = readerOpening || chrome.offscreen.createDocument({
+    url: "offscreen.html",
+    reasons: ["DOM_PARSER", "WORKERS"],
+    justification: "Panelin Yazdır PDF'inden alıcı telefonunu okumak"
+  }).finally(() => { readerOpening = null; });
+  await readerOpening;
+}
+
+async function readPhone(row) {
+  await openReader();
   const url = SK_PRINT_URL + "?" + new URLSearchParams({
     FaturaObjId: String(row.FaturaObjId ?? ""), TesellumObjId: String(row.TesellumObjId)
   });
@@ -145,15 +164,16 @@ async function collectOnce() {
       await updateLink(code, { company: answer.company, waiting: waitingCount(answer), error: "", syncedAt: Date.now() });
       const account = code.split("-")[0];
       waiting.push(...answer.waiting.map((item) => ({ ...item, code, key: account + ":" + item.id })));
-      waiting.push(...(answer.listed || []).map((item) => ({ ...item, code, listed: true, key: account + ":t" + item.trackingNo })));
+      waiting.push(...(answer.listed || []).map((item) => ({ ...item, day: item.created, code, listed: true, key: account + ":t" + item.trackingNo })));
     } catch (err) {
       await updateLink(code, { error: err.message });
     }
   }
   const tries = Object.fromEntries(waiting.filter((item) => counts[item.key]).map((item) => [item.key, counts[item.key]]));
   const untried = waiting.filter((item) => (tries[item.key] || 0) < SK_MAX_TRIES);
-  let open = untried.filter((item) => !item.listed);
-  const listed = untried.filter((item) => item.listed);
+  // Sürat'in listelediği gönderinin günü bellidir. Ötekiler henüz kabul edilmemiştir, son günlerde aranır.
+  const dated = untried.filter((item) => item.day);
+  let open = untried.filter((item) => !item.day && Date.parse(item.created) > Date.now() - SK_SCAN_DAYS * SK_DAY);
   if (!untried.length) {
     await chrome.storage.local.set({ phoneTries: { day: today, counts: tries } });
     return;
@@ -217,16 +237,16 @@ async function collectOnce() {
       open = open.filter((item) => !done.has(item.key));
     }
     scanned = full && complete;
-    // Inner'dan açılmayan gönderilerin günü bellidir; yeniden eskiye, kalan hak kadar okunur.
-    for (const code of new Set(listed.map((item) => item.code))) {
-      const own = listed.filter((item) => item.code === code);
+    // Günü belli olanlar yeniden eskiye, kalan hak kadar okunur.
+    for (const code of new Set(dated.map((item) => item.code))) {
+      const own = dated.filter((item) => item.code === code);
       // Panelde bulunamayan gönderinin günü sona kalır; henüz bakılmamış günleri bekletmez.
-      const fresh = new Set(own.filter((item) => !tries[item.key]).map((item) => item.created));
-      const days = [...new Set(own.map((item) => item.created))].sort().reverse();
+      const fresh = new Set(own.filter((item) => !tries[item.key]).map((item) => item.day));
+      const days = [...new Set(own.map((item) => item.day))].sort().reverse();
       let matched = false;
       for (const day of [...days.filter((day) => fresh.has(day)), ...days.filter((day) => !fresh.has(day))]) {
         if (!left) break;
-        const items = own.filter((item) => item.created === day);
+        const items = own.filter((item) => item.day === day);
         const done = await readDay(listedDate(day), items);
         if (!done) break;
         for (const item of items) if (!done.has(item.key)) tries[item.key] = (tries[item.key] || 0) + 1;
@@ -240,12 +260,11 @@ async function collectOnce() {
   } finally {
     await send();
     await chrome.storage.local.set({ phoneTries: { day: today, counts: tries }, ...(scanned ? { phoneScan: Date.now() } : {}) });
-    if (await chrome.offscreen.hasDocument()) await chrome.offscreen.closeDocument();
   }
 }
 
 function collectPhones() {
-  collecting = collecting || collectOnce().finally(() => { collecting = null; });
+  collecting = collecting || withReader(collectOnce).finally(() => { collecting = null; });
   return collecting;
 }
 

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Ceneyra Inner - Kargo Eklentisi",
-  "version": "1.12.1",
+  "version": "1.13.0",
   "description": "Gönderilen Kargo listesinden müşteri mesajı ve telefon kopyalar, Ceneyra Inner'da yedek parça gönderisi açar, müşteri telefonlarını Inner'a kendiliğinden aktarır.",
   "permissions": ["storage", "alarms", "notifications", "offscreen"],
   "host_permissions": [

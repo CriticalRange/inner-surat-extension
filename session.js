@@ -76,11 +76,15 @@ async function scheduleSessionCheck() {
   const { keepSession } = await sessionSettings();
   if (!keepSession) {
     await chrome.alarms.clear(SK_SESSION_ALARM);
+    await chrome.alarms.clear(SK_ASK_ALARM);
     showSessionState("");
     return;
   }
   if (!await chrome.alarms.get(SK_SESSION_ALARM)) {
     await chrome.alarms.create(SK_SESSION_ALARM, { delayInMinutes: 0.5, periodInMinutes: SK_SESSION_MINUTES });
+  }
+  if (!await chrome.alarms.get(SK_ASK_ALARM)) {
+    await chrome.alarms.create(SK_ASK_ALARM, { delayInMinutes: SK_ASK_MINUTES, periodInMinutes: SK_ASK_MINUTES });
   }
 }
 
