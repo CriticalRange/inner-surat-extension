@@ -36,7 +36,7 @@ async function findAsked(link, ask) {
     return { reason: account && account !== link.account ? "otherAccount" : "notListed" };
   } catch (err) {
     const { state } = await checkPanelSession();
-    return { reason: state === "closed" ? "closed" : "panel" };
+    return { reason: needsLogin(state) ? "closed" : "panel" };
   }
 }
 
@@ -56,7 +56,7 @@ async function answerAsk(link, ask) {
 async function checkAsks() {
   const { panelSession } = await sessionSettings();
   await Promise.all((await innerLinks()).map(async (link) => {
-    const res = await askInner(link, "?open=" + (panelSession.state !== "closed"));
+    const res = await askInner(link, "?open=" + (!needsLogin(panelSession.state)));
     if (!res.ok) return;
     // Panel aynı oturumun isteklerini sırayla işler.
     for (const ask of (await res.json()).asks) await answerAsk(link, ask);

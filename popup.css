@@ -39,6 +39,7 @@ h2 { margin: 10px 0 2px; font-size: 14px; font-weight: 640; }
 label.setting { cursor: pointer; }
 .setting > span { flex: 1; min-width: 0; }
 .setting-title { display: block; font-weight: 580; }
+#siteData:not([hidden]) { display: block; width: 100%; margin-top: 10px; }
 .setting-sub { display: block; margin-top: 1px; color: var(--muted); font-size: 12px; }
 
 [data-tone]::before {

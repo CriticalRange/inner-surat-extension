@@ -39,6 +39,19 @@ Anlayışınız için teşekkür eder, iyi günler dileriz.`;
 const SK_DEFAULT_WARN_IF_DELIVERED = true;
 const SK_DEFAULT_SPARE_DESI = 10;
 
+/** Panel desiyi "1.028,50" biçiminde yazar. */
+function parseDesi(raw) {
+  if (raw == null || raw === "") return NaN;
+  let text = String(raw).trim().replace(/\s/g, "");
+  if (!text) return NaN;
+  if (text.indexOf(",") !== -1 && text.indexOf(".") !== -1) {
+    text = text.replace(/\./g, "").replace(",", ".");
+  } else {
+    text = text.replace(",", ".");
+  }
+  return parseFloat(text);
+}
+
 function migratePlanlananTemplate(template) {
   return String(template || "").replace(
     /^[^\S\n]*(?:Kargo tarafından planlanan teslim tarihi|Planlanan teslim tarihi)[^\S\n]*:[^\S\n]*\*?[^\S\n]*\{\{[^\S\n]*PlanlananTeslimTarihi[^\S\n]*\}\}(?:[^\S\n]*\{\{[^\S\n]*PlanlananTeslimGunu[^\S\n]*\}\})?[^\S\n]*\*?[^\S\n]*$/gim,

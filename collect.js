@@ -1,4 +1,5 @@
-// Inner'da numarası eksik gönderilerin açık telefonunu panelden okuyup Inner'a yazar.
+// Inner'da numarası eksik gönderilerin açık telefonunu panelden okuyup Inner'a yazar. Inner'dan açılmayan
+// gönderinin desisini de panel listesinden yazar; Inner yedek parçayı bundan tanır.
 // Panel sekmesinin veya Inner'ın açık olması gerekmez. Numara eklentide saklanmaz ve günlüğe yazılmaz.
 const SK_INNER_API = "https://api-inner.ceneyra.com/v1/extension/surat";
 const SK_INNER_CONNECT = "ceneyra-inner://surat-eklentisi";
@@ -9,9 +10,12 @@ const SK_CODE_RE = /^([1-9]\d{0,17})-([0-9a-f]{64})$/;
 const SK_REQUEST_TIMEOUT = 25000;
 // Panel aynı oturumun isteklerini sırayla işler: istekler tek tek ve aralıklı gider ki
 // kullanıcı panelde çalışırken beklemesin. Kalanlar sonraki tura kalır.
-const SK_PAUSE = 1000;
-const SK_PER_RUN = 40;
+// 30 Aralık'ta birkaç yüz PDF'i saniyede bir okuyan oturum panel tarafından reddedildi; okuma bu yüzden yavaştır.
+const SK_PAUSE = 5000;
+const SK_PER_RUN = 15;
 const SK_SEND_EVERY = 10;
+// Yalnız desisi eksik gönderiler için bir turda en çok bu kadar günün listesi istenir.
+const SK_DESI_DAYS = 10;
 // Numarası okunamayan PDF aynı gün en çok bu kadar denenir.
 const SK_MAX_TRIES = 3;
 // Art arda bu kadar PDF okunamazsa sorun paneldedir; tur bırakılır.
@@ -45,7 +49,7 @@ function updateLink(code, change) {
   return linkWrite;
 }
 
-async function exchangeWithInner(code, phones, listed = []) {
+async function exchangeWithInner(code, phones, listed = [], desi = []) {
   const [, account, secret] = SK_CODE_RE.exec(code) || [];
   if (!account) throw new Error("Bağlantı geçersiz, Inner'a yeniden bağlanın");
   let res;
@@ -55,8 +59,8 @@ async function exchangeWithInner(code, phones, listed = []) {
       credentials: "omit",
       cache: "no-store",
       headers: { Authorization: "Bearer " + secret, "Content-Type": "application/json" },
-      // Eski Inner sunucusu bilmediği alanı reddeder; `listed` yalnız sunucu sorduysa gider.
-      body: JSON.stringify(listed.length ? { phones, listed } : { phones }),
+      // Eski Inner sunucusu bilmediği alanı reddeder; `listed` ve `desi` yalnız sunucu sorduysa gider.
+      body: JSON.stringify({ phones, ...(listed.length ? { listed } : {}), ...(desi.length ? { desi } : {}) }),
       signal: AbortSignal.timeout(SK_REQUEST_TIMEOUT)
     });
   } catch (err) {
@@ -158,6 +162,7 @@ async function collectOnce() {
   const today = panelDate(Date.now());
   const counts = phoneTries.day === today ? phoneTries.counts : {};
   const waiting = [];
+  let unweighed = [];
   for (const { code } of await innerLinks()) {
     try {
       const answer = await exchangeWithInner(code, []);
@@ -165,31 +170,54 @@ async function collectOnce() {
       const account = code.split("-")[0];
       waiting.push(...answer.waiting.map((item) => ({ ...item, code, key: account + ":" + item.id })));
       waiting.push(...(answer.listed || []).map((item) => ({ ...item, day: item.created, code, listed: true, key: account + ":t" + item.trackingNo })));
+      unweighed.push(...(answer.desi || []).map((item) => ({ ...item, code, key: account + ":d" + item.trackingNo })));
     } catch (err) {
       await updateLink(code, { error: err.message });
     }
   }
-  const tries = Object.fromEntries(waiting.filter((item) => counts[item.key]).map((item) => [item.key, counts[item.key]]));
+  const tries = Object.fromEntries([...waiting, ...unweighed].filter((item) => counts[item.key]).map((item) => [item.key, counts[item.key]]));
   const untried = waiting.filter((item) => (tries[item.key] || 0) < SK_MAX_TRIES);
+  unweighed = unweighed.filter((item) => (tries[item.key] || 0) < SK_MAX_TRIES);
   // Sürat'in listelediği gönderinin günü bellidir. Ötekiler henüz kabul edilmemiştir, son günlerde aranır.
   const dated = untried.filter((item) => item.day);
   let open = untried.filter((item) => !item.day && Date.parse(item.created) > Date.now() - SK_SCAN_DAYS * SK_DAY);
-  if (!untried.length) {
+  if (!untried.length && !unweighed.length) {
     await chrome.storage.local.set({ phoneTries: { day: today, counts: tries } });
     return;
   }
 
   const found = new Map();
+  const weighed = new Map();
+  /** Bir günün listesini ister ve bu listede bulunan eksik desileri not eder. */
+  const readList = async (day) => {
+    const rows = await panelRows(day);
+    const done = new Set();
+    for (const { item, row } of matchRows(rows, unweighed)) {
+      const desi = parseDesi(row.ToplamDesi);
+      if (!(desi > 0)) continue;
+      weighed.set(item.code, [...(weighed.get(item.code) || []), { trackingNo: item.trackingNo, desi }]);
+      delete tries[item.key];
+      done.add(item);
+    }
+    unweighed = unweighed.filter((item) => !done.has(item));
+    return rows;
+  };
   const send = async () => {
-    for (const [code, items] of [...found]) {
+    for (const code of new Set([...found.keys(), ...weighed.keys()])) {
+      const items = found.get(code) || [];
+      const desi = weighed.get(code) || [];
       found.delete(code);
+      weighed.delete(code);
       try {
         const answer = await exchangeWithInner(code,
           items.filter(({ item }) => !item.listed).map(({ item, phone }) => ({ id: item.id, phone })),
-          items.filter(({ item }) => item.listed).map(({ item, phone }) => ({ trackingNo: item.trackingNo, phone })));
-        await updateLink(code, { waiting: waitingCount(answer), error: "", syncedAt: Date.now(), savedAt: Date.now() });
+          items.filter(({ item }) => item.listed).map(({ item, phone }) => ({ trackingNo: item.trackingNo, phone })),
+          desi);
+        await updateLink(code, {
+          waiting: waitingCount(answer), error: "", syncedAt: Date.now(), ...(items.length ? { savedAt: Date.now() } : {})
+        });
       } catch (err) {
-        // Gönderi Inner'da numarasız kaldığı için sonraki turda yeniden okunur.
+        // Gönderi Inner'da numarasız veya desisiz kaldığı için sonraki turda yeniden okunur.
         await updateLink(code, { error: err.message });
       }
     }
@@ -201,7 +229,7 @@ async function collectOnce() {
   let errors = 0;
   /** Bir günün bekleyen gönderilerini okur. Listede bulunanların anahtarlarını, turun sınırı dolduysa null döner. */
   const readDay = async (day, items) => {
-    const matches = matchRows(await panelRows(day), items);
+    const matches = matchRows(await readList(day), items);
     for (const { item, row } of matches) {
       if (!left) return null;
       left -= 1;
@@ -253,6 +281,21 @@ async function collectOnce() {
         matched = matched || done.size > 0;
         // Hiçbiri yoksa panelde başka bir cari açık olabilir; bu şirketin öteki günleri bu turda aranmaz.
         if (!matched) break;
+      }
+    }
+    // Numarası zaten bulunan gönderilerin desisi için yalnız o günün listesi istenir, PDF okunmaz.
+    let lists = SK_DESI_DAYS;
+    for (const code of new Set(unweighed.map((item) => item.code))) {
+      const own = () => unweighed.filter((item) => item.code === code);
+      for (const day of [...new Set(own().map((item) => item.created))].sort().reverse()) {
+        if (!lists) break;
+        const before = own().length;
+        if (!own().some((item) => item.created === day)) continue;
+        lists -= 1;
+        await readList(listedDate(day));
+        for (const item of own()) if (item.created === day) tries[item.key] = (tries[item.key] || 0) + 1;
+        await pause(SK_PAUSE);
+        if (own().length === before) break;
       }
     }
   } catch (err) {

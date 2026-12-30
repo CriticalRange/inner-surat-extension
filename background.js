@@ -1,4 +1,4 @@
-importScripts("session.js", "collect.js", "lookup.js", "update.js");
+importScripts("defaults.js", "session.js", "collect.js", "lookup.js", "update.js");
 
 const SK_TAKIP_URL = "https://www.suratkargo.com.tr/KargoTakip/?kargotakipno=";
 

@@ -165,15 +165,22 @@ function clock(time) {
   return new Date(time).toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" });
 }
 
+const siteDataEl = document.getElementById("siteData");
+siteDataEl.addEventListener("click", () => {
+  chrome.tabs.create({ url: "chrome://settings/content/siteDetails?site=" + encodeURIComponent("https://ekargo.suratkargo.com.tr") });
+});
+
 function showSession() {
   chrome.storage.local.get({ keepSession: true, panelSession: null }, ({ keepSession, panelSession }) => {
     keepSessionEl.checked = keepSession;
+    siteDataEl.hidden = !keepSession || !panelSession || panelSession.state !== "refused";
     const session = panelSession || {};
     sessionStateEl.dataset.tone = !keepSession || !session.checkedAt ? "neutral"
-      : session.state === "open" ? "good" : session.state === "closed" ? "error" : "pending";
+      : session.state === "open" ? "good" : ["closed", "refused"].includes(session.state) ? "error" : "pending";
     if (!keepSession) sessionStateEl.textContent = "Kapalı: panel bir süre sonra çıkış yapabilir";
     else if (!session.checkedAt) sessionStateEl.textContent = "Henüz bakılmadı";
     else if (session.state === "closed") sessionStateEl.textContent = "Oturum kapandı, panele yeniden giriş yapın";
+    else if (session.state === "refused") sessionStateEl.textContent = "Panel bu Chrome'daki oturumu reddediyor. Site verilerini silip panele yeniden giriş yapın";
     else if (session.state === "open") {
       sessionStateEl.textContent = `Oturum açık (${clock(session.openSince)} beri), son kontrol ${clock(session.checkedAt)}`;
     } else sessionStateEl.textContent = `Panel ${clock(session.checkedAt)} kontrolünde cevap vermedi, yeniden denenecek`;

@@ -2,6 +2,9 @@
 // sekmeyi yavaşlatması veya uykuya alması oturumu düşürmez.
 const SK_PANEL_URL = "https://ekargo.suratkargo.com.tr/Raporlar/GonderilenKargo";
 const SK_SESSION_ALARM = "skOturum";
+const SK_HOME_URL = "https://ekargo.suratkargo.com.tr/";
+// Yeni oturum için bu siteye ait çerezlerin silindiği Chrome sayfası.
+const SK_SITE_DATA_URL = "chrome://settings/content/siteDetails?site=" + encodeURIComponent("https://ekargo.suratkargo.com.tr");
 const SK_SESSION_MINUTES = 5;
 // Chrome 30 saniyede cevap gelmeyen istekte arka planı kapatır. Panel aynı oturumun isteklerini
 // sıraya koyduğu için uzun bir liste sorgusu yoklamayı bekletebilir; bu "cevap yok" sayılır.
@@ -14,13 +17,22 @@ function sessionSettings() {
   return chrome.storage.local.get({ keepSession: true, panelSession: SK_SESSION_DEFAULT });
 }
 
-/** "open", "closed" (giriş sayfası geldi) veya "unknown" (panel cevap vermedi; oturum kapanmış sayılmaz). */
+/** Panel bu Chrome'un çerezleriyle gelen her isteği reddediyor, çerezsiz isteğe cevap veriyor mu? */
+async function refusesThisChrome(signal) {
+  const answers = async (credentials) => (await fetch(SK_HOME_URL, { credentials, cache: "no-store", signal })).ok;
+  return !await answers("include") && await answers("omit");
+}
+
+/**
+ * "open", "closed" (giriş sayfası geldi), "refused" (panel yalnız bu Chrome'un oturumunu reddediyor)
+ * veya "unknown" (panel cevap vermedi; oturum kapanmış sayılmaz).
+ */
 async function readPanelSession() {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), SK_SESSION_TIMEOUT);
   try {
     const res = await fetch(SK_PANEL_URL, { credentials: "include", cache: "no-store", signal: ctrl.signal });
-    if (!res.ok) return "unknown";
+    if (!res.ok) return await refusesThisChrome(ctrl.signal) ? "refused" : "unknown";
     const html = await res.text();
     if (html.includes("GonderilenKargoModel")) return "open";
     return res.redirected || /type=["']?password/i.test(html) ? "closed" : "unknown";
@@ -31,11 +43,14 @@ async function readPanelSession() {
   }
 }
 
+/** Bu durumlarda kullanıcı yeniden giriş yapana kadar numara aranmaz. */
+const needsLogin = (state) => state === "closed" || state === "refused";
+
 function showSessionState(state) {
-  const closed = state === "closed";
+  const closed = needsLogin(state);
   chrome.action.setBadgeBackgroundColor({ color: "#b91c1c" });
   chrome.action.setBadgeText({ text: closed ? "!" : "" });
-  chrome.action.setTitle({ title: closed ? "Sürat paneli oturumu kapandı, yeniden giriş yapın" : "Ceneyra Inner - Kargo Eklentisi" });
+  chrome.action.setTitle({ title: state === "refused" ? "Sürat paneli bu Chrome'daki oturumu reddediyor" : closed ? "Sürat paneli oturumu kapandı, yeniden giriş yapın" : "Ceneyra Inner - Kargo Eklentisi" });
 }
 
 async function runSessionCheck() {
@@ -46,17 +61,18 @@ async function runSessionCheck() {
   const next = {
     state,
     checkedAt: now,
-    openSince: state === "open" ? panelSession.openSince || now : state === "closed" ? 0 : panelSession.openSince
+    openSince: state === "open" ? panelSession.openSince || now : needsLogin(state) ? 0 : panelSession.openSince
   };
   await chrome.storage.local.set({ panelSession: next });
   showSessionState(state);
   // openSince yalnız kapanışta sıfırlanır; böylece kapanış bir kez bildirilir.
-  if (state === "closed" && panelSession.openSince) {
+  if (needsLogin(state) && panelSession.openSince) {
     chrome.notifications.create("skOturum", {
       type: "basic",
       iconUrl: "icons/icon128.png",
-      title: "Sürat paneli oturumu kapandı",
-      message: "Müşteri numaraları alınamıyor. Panele yeniden giriş yapın."
+      title: state === "refused" ? "Sürat paneli bu oturumu reddediyor" : "Sürat paneli oturumu kapandı",
+      message: state === "refused" ? "Tıklayın, açılan sayfada Verileri sil'e basın, sonra panele yeniden giriş yapın."
+        : "Müşteri numaraları alınamıyor. Panele yeniden giriş yapın."
     });
   }
   return next;
@@ -94,6 +110,10 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 chrome.notifications.onClicked.addListener(async (id) => {
   if (id !== "skOturum") return;
   chrome.notifications.clear(id);
+  if ((await sessionSettings()).panelSession.state === "refused") {
+    chrome.tabs.create({ url: SK_SITE_DATA_URL });
+    return;
+  }
   const [tab] = await chrome.tabs.query({ url: "https://ekargo.suratkargo.com.tr/*" });
   if (!tab) {
     chrome.tabs.create({ url: SK_PANEL_URL });

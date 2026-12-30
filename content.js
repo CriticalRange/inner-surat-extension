@@ -85,18 +85,6 @@ function siparisKey(fields) {
     .trim();
 }
 
-function parseDesi(raw) {
-  if (raw == null || raw === "") return NaN;
-  let text = String(raw).trim().replace(/\s/g, "");
-  if (!text) return NaN;
-  if (text.indexOf(",") !== -1 && text.indexOf(".") !== -1) {
-    text = text.replace(/\./g, "").replace(",", ".");
-  } else {
-    text = text.replace(",", ".");
-  }
-  return parseFloat(text);
-}
-
 function parseSkDate(raw) {
   const text = String(raw || "").trim();
   if (!text) return null;
